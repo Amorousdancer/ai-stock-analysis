@@ -260,46 +260,102 @@ if parsed["risk_level"] not in valid_risks:
 
 ---
 
-## Debug 记录: 依赖版本冲突解决
+## Debug 记录: AI 工具调试实录
 
-### 问题描述
+本次开发过程中遇到并解决了多个 Bug，以下是 4 个最典型的调试记录。
 
-在配置 Python 后端依赖时，遇到 `pip install` 依赖解析失败:
+---
 
+### Bug 1: yfinance 频繁限速 → 切换 Yahoo Finance HTTP 直连
+
+**问题**: 开发测试时多次请求 yfinance，触发 IP 级别限速，所有股票查询返回 `Too Many Requests. Rate limited. Try after a while.`，等待 15 分钟仍未恢复。
+
+**排查**:
+1. 确认 yfinance 的 `Ticker().info` 和 `download()` 均被限速
+2. 尝试重试+退避策略 (5s/10s/15s)，无效——IP 已被封锁
+3. 用 `curl` 直接请求 `https://query1.finance.yahoo.com/v8/finance/chart/AAPL`，返回 200 OK
+
+**结论**: yfinance 库自己被限速，但 Yahoo Finance 的 HTTP API 仍可正常访问。
+
+**解决**: 放弃 yfinance 库，改用 `requests` 直连 Yahoo Finance HTTP API，并用 `fc.yahoo.com` 获取 Cookie + Crumb 鉴权访问 quoteSummary 获取公司名/市值等元数据。
+
+```python
+# 关键代码: 获取 Cookie → Crumb → 访问受保护的 API
+session = requests.Session()
+session.get("https://fc.yahoo.com/", timeout=10)            # 获取 Cookie
+crumb = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb").text  # 获取 Crumb
+# 现在可以用带 crumb 的 URL 访问 quoteSummary
 ```
-ERROR: Cannot install -r requirements.txt (line 5) and httpx==0.28.1
-because these package versions have conflicting dependencies.
 
-The conflict is caused by:
-    The user requested httpx==0.28.1
-    supabase 2.7.4 depends on httpx<0.28 and >=0.24
+---
+
+### Bug 2: DeepSeek 返回 ThinkingBlock 导致 JSON 解析崩溃
+
+**问题**: AI 分析接口返回 500 错误，后端日志显示:
+```
+'ThinkingBlock' object has no attribute 'text'
 ```
 
-### 排查过程
+**排查**:
+1. curl 调用 DeepSeek `/anthropic/v1/messages` 端点，返回 200 OK
+2. 打印原始响应，发现 `response.content` 包含多个块，第一个是 `ThinkingBlock` (type="thinking")，第二个才是 `TextBlock` (type="text")
+3. 原代码 `response.content[0].text` 直接取第一个块的 `.text` 属性 → 报错
+4. DeepSeek V4 Pro 会返回思考链，这是 Anthropic 协议的扩展
 
-1. **定位冲突**: supabase 库 (2.7.4) 要求 `httpx<0.28`，但全局已安装 httpx 0.28.1
-2. **尝试降级 httpx**: 设置 `httpx>=0.24.0,<0.28.0` — 但 openai 2.x 又需要 `httpx>=0.28`
-3. **版本矩阵分析**:
-   - supabase 2.7.4 → httpx<0.28
-   - openai 2.x → httpx>=0.28
-   - openai 1.x → httpx>=0.24
+**解决**: 遍历 content 块，只取 `type == "text"` 的块:
 
-### 解决方案
+```python
+# 修复前
+llm_output = response.content[0].text.strip()
 
-同时约束 openai 版本和 httpx 版本:
+# 修复后
+text_blocks = [b for b in response.content if b.type == "text"]
+if not text_blocks:
+    raise ValueError("No text in LLM response")
+llm_output = text_blocks[0].text.strip()
+```
 
+---
+
+### Bug 3: Supabase 项目域名 DNS 不解析
+
+**问题**: Supabase 历史记录保存/读取始终失败，错误信息:
+```
+[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol
+```
+
+**排查过程**:
+1. 以为是 SSL 证书问题 → 尝试 `verify=False`，仍然失败
+2. 用 `nslookup vtqvgjtkprrfwpkbsosh.supabase.co 8.8.8.8` 测试 → 返回 **"Non-existent domain"**
+3. 在用户 Chrome 浏览器中直接访问该 URL → 同样 **"无法访问此页面"**
+4. 检查项目状态 → Dashboard 显示 "Healthy"，但 DNS 确实不存在
+5. 项目区域为 `ap-northeast-1` (Tokyo)，怀疑区域 DNS 传播有问题
+
+**解决**: 删除旧项目，创建新项目时选择不同 Region，新域名 `vigojsjeblexfjcvhbaa.supabase.co` 立即解析成功。
+
+**教训**: Supabase 项目域名应在创建后立即验证 DNS 解析；Tokyo 区域可能存在 DNS 延迟问题。
+
+---
+
+### Bug 4: pip 依赖版本冲突 (supabase vs httpx)
+
+**问题**: 安装 Python 依赖时报错:
+```
+supabase 2.7.4 depends on httpx<0.28 and >=0.24
+The user requested httpx==0.28.1
+```
+
+**排查**:
+1. supabase 2.7.4 要求 `httpx<0.28`，但全局已安装 httpx 0.28.1
+2. 降级 httpx 到 `<0.28` → openai 2.x 又需要 `httpx>=0.28`
+3. 降级 openai 到 1.x → 与 langchain-openai 冲突（全局包，不影响本项目）
+4. 最终发现 supabase 2.30.0 已支持 httpx 0.28
+
+**解决**: 使用范围约束而非精确版本:
 ```txt
-# requirements.txt (修复后)
-openai>=1.50.0,<2.0.0     # 使用 1.x 版本，兼容 httpx<0.28
-httpx>=0.24.0               # 不设上限，让 pip 自行解析
-supabase>=2.7.0             # 使用最新的 supabase (2.30.0)
+openai>=1.50.0,<2.0.0    # 后来替换为 anthropic SDK
+httpx>=0.24.0              # 不设上限
+supabase>=2.7.0            # pip 自动选了 2.30.0
 ```
 
-最终 pip 成功解析: openai 1.109.1 + supabase 2.30.0 + httpx 0.28.1 (supabase 2.30.0 已支持 httpx 0.28)。
-
-### 经验教训
-
-- **不要过度固定版本**: 初始设置了 `openai==1.59.0` (该版本不存在) 和 `httpx==0.28.1` (与旧版 supabase 冲突)
-- **使用范围约束而非精确版本**: `>=` 比 `==` 更灵活，让 pip 的依赖解析器找到兼容组合
-- **优先使用最新稳定版**: supabase 2.30.0 已修复 httpx 兼容性问题
-- **遇到冲突时先查上游 changelog**: 看是否有新版本修复了依赖问题
+**教训**: 不要精确固定版本号 (`==`)，用范围约束 (`>=`) 让 pip 自行解析兼容组合。
